@@ -3,69 +3,73 @@
 
 <head>
 	<meta charset="UTF-8" />
-	<meta
-			name="viewport"
-			content="initial-scale=1.0, maximum-scale=1.0, user-scalable=no, width=device-width"
-		/>
+	<meta name="viewport" content="initial-scale=1.0, maximum-scale=1.0, user-scalable=no, width=device-width" />
 
 	<% (meta??[]).forEach(function(mt) { %>
 		<meta name="<%= mt.name %>" content="<%= mt.value %>" />
-	<% }); %>
-	
-	<title>Adv Ima Test</title>
-	<style>
-		/* [START player_css] */
-		#mainContainer {
-			position: relative;
-			width: 640px;
-			height: 360px;
-		}
+		<% }); %>
 
-		#content {
-			position: absolute;
-			top: 0;
-			left: 0;
-			width: 640px;
-			height: 360px;
-		}
+			<title>Adv Ima Test</title>
+			<style>
+				/* [START player_css] */
+				#mainContainer {
+					position: relative;
+					width: 640px;
+					height: 360px;
+				}
 
-		#contentElement {
-			width: 640px;
-			height: 360px;
-			overflow: hidden;
-		}
+				#content {
+					position: absolute;
+					top: 0;
+					left: 0;
+					width: 640px;
+					height: 360px;
+				}
 
-		#playButton {
-			margin-top: 10px;
-			vertical-align: top;
-			width: 350px;
-			height: 60px;
-			padding: 0;
-			font-size: 22px;
-			color: white;
-			text-align: center;
-			text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-			background: #2c3e50;
-			border: 0;
-			border-bottom: 2px solid #22303f;
-			cursor: pointer;
-			-webkit-box-shadow: inset 0 -2px #22303f;
-			box-shadow: inset 0 -2px #22303f;
-		}
+				#contentElement {
+					width: 640px;
+					height: 360px;
+					overflow: hidden;
+				}
 
-		/* [END player_css] */
+				#playButton {
+					margin-top: 10px;
+					vertical-align: top;
+					width: 350px;
+					height: 60px;
+					padding: 0;
+					font-size: 22px;
+					color: white;
+					text-align: center;
+					text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+					background: #2c3e50;
+					border: 0;
+					border-bottom: 2px solid #22303f;
+					cursor: pointer;
+					-webkit-box-shadow: inset 0 -2px #22303f;
+					box-shadow: inset 0 -2px #22303f;
+				}
 
-		/* [START ad_container_css] */
-		#adContainer {
-			position: absolute;
-			top: 0;
-			left: 0;
-			width: 640px;
-			height: 360px;
-		}
+				/* [END player_css] */
 
-		/* [END ad_container_css] */
-	</style>
+				/* [START ad_container_css] */
+				#adContainer {
+					position: absolute;
+					top: 0;
+					left: 0;
+					width: 640px;
+					height: 360px;
+				}
+
+				/* [END ad_container_css] */
+
+				canvas {
+					max-width: 800px;
+					height: 400px;
+					background-color: white;
+				}
+			</style>
+
 </head>
 
 <body>
@@ -81,6 +85,7 @@
 		<!-- [END ad_container] -->
 	</div>
 	<button id="playButton">Play</button>
+	<canvas id="bandwidthChart"></canvas>
 	<script type="module" src="./src/main.ts"></script>
 </body>
 

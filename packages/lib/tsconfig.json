@@ -3,6 +3,10 @@
 	"compilerOptions": {
 		"outDir": "dist",
 		"rootDir": "src",
+		"module": "ESNext",
+		"target": "esnext",
+		"useDefineForClassFields": false,
+		"noEmitHelpers": true,
 		"declaration": true,
 		"declarationMap": true,
 		"emitDeclarationOnly": true,
@@ -10,8 +14,12 @@
 		"strict": true,
 		"skipLibCheck": true,
 		"allowSyntheticDefaultImports": true,
-		"resolveJsonModule": true
+		"resolveJsonModule": true,
+		"jsx": "react-jsx",
+		"jsxImportSource": "preact",
+		"typeRoots": ["../../node_modules/@types", "./node_modules/@types", "./src/types"],
+		"types": ["vmap", "google_interactive_media_ads_types", "node"]
 	},
-	"include": ["src"],
-	"exclude": ["node_modules", "dist", "**/*.test.ts", "**/*.spec.ts"]
+	"include": ["src/**/*"],
+	"exclude": ["node_modules", "**/*.test.ts", "**/*.spec.ts"]
 }

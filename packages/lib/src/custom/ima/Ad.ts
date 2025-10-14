@@ -1,6 +1,6 @@
-import { VASTAd, VASTCreative, VASTMediaFile } from "@dailymotion/vast-client";
+import { Ad as VastAd, Creative as VastCreative, MediaFile as VastMediaFile } from "@dailymotion/vast-client";
+import logger from "../../helpers/logger";
 import { AdPodInfo } from "./AdPodInfo";
-import logger from "../../utils/logger";
 
 const TAG = "ima:Ad";
 export class Ad implements google.ima.Ad {
@@ -36,10 +36,10 @@ export class Ad implements google.ima.Ad {
 	private wrapperCreativeIds: string[];
 	private linear: boolean;
 
-	constructor(vastAd: VASTAd, creative: VASTCreative, mediaFile: VASTMediaFile, podInfo: AdPodInfo) {
+	constructor(vastAd: VastAd, creative: VastCreative, mediaFile: VastMediaFile, podInfo: AdPodInfo) {
 		this.adId = vastAd.id || "undefined";
 		this.adPodInfo = podInfo;
-		this.adSystem = vastAd.adSystem || "";
+		this.adSystem = vastAd.system?.value || "";
 		this.advertiserName = vastAd.advertiser || "";
 		this.apiFramework = creative.apiFramework || "";
 		this.companionAds = [];
@@ -47,13 +47,13 @@ export class Ad implements google.ima.Ad {
 		this.creativeId = creative.id || "";
 		this.dealId = "";
 		this.description = vastAd.description || "";
-		this.duration = creative.duration || 0;
+		this.duration = "duration" in creative ? creative.duration || 0 : 0;
 		this.height = 0;
 		this.mediaUrl = null;
 		this.minSuggestedDuration = 0;
-		this.skipTimeOffset = creative.skipDelay || -1;
+		this.skipTimeOffset = "skipDelay" in creative ? creative.skipDelay || -1 : -1;
 		this.surveyUrl = null;
-		this.title = vastAd.adTitle || "";
+		this.title = vastAd.title || "";
 		this.traffickingParameters = {};
 		this.traffickingParametersString = "";
 		this.uiElements = [];
@@ -68,6 +68,9 @@ export class Ad implements google.ima.Ad {
 		this.wrapperAdSystems = [];
 		this.wrapperCreativeIds = [];
 		this.linear = creative.type === "linear";
+	}
+	getContentType(): string {
+		return "video/mp4";
 	}
 
 	getAdId(): string {

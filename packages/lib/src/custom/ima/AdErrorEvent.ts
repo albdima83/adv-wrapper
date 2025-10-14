@@ -1,5 +1,5 @@
 import { AdError } from "./AdError";
-import { google_ima_AdErrorEvent_Type } from "../../generated";
+import { google_ima_AdErrorEvent_Type } from "../../generated/google-ima-types";
 
 const ImaType = google_ima_AdErrorEvent_Type;
 

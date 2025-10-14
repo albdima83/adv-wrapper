@@ -1,5 +1,5 @@
-import { EventEmitter } from "../../utils/eventEmitter";
-import logger from "../../utils/logger";
+import { EventEmitter } from "../../helpers/eventEmitter";
+import logger from "../../helpers/logger";
 import { AdDisplayContainer } from "./AdDisplayContainer";
 import { AdError } from "./AdError";
 import { AdErrorEvent } from "./AdErrorEvent";
@@ -55,6 +55,7 @@ export class AdsLoader implements google.ima.AdsLoader {
 	}
 
 	public requestAds(adsRequest: AdsRequest, userRequestContext?: object | null): void {
+		console.log("@@@@ requestAds");
 		this.userRequestContext = userRequestContext || undefined;
 		const adTagUrl = adsRequest.adTagUrl;
 		if (!adTagUrl) {
@@ -67,8 +68,9 @@ export class AdsLoader implements google.ima.AdsLoader {
 		}
 		this.adsManager = new AdsManager(adsRequest, this.adDisplayContainer);
 		this.adsManager
-			.fetchAds()
+			.fetchVmap()
 			.then((_adsManager) => {
+				console.log("@@@@ fetchVmap ==> ");
 				this.adsManager = _adsManager;
 				return this.eventEmitter.emit(
 					google.ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED,

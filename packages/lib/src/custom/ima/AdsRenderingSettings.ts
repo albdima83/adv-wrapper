@@ -9,6 +9,7 @@ class AdsRenderingSettings implements google.ima.AdsRenderingSettings {
 	uiElements: string[] | null = null;
 	useStyledLinearAds: boolean = true;
 	useStyledNonLinearAds: boolean = false;
+	loadInIframe: boolean = true;
 }
 
 export { AdsRenderingSettings };

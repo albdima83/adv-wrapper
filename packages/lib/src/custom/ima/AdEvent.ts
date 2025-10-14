@@ -1,5 +1,5 @@
 import { Ad } from "./Ad";
-import { google_ima_AdEvent_Type } from "../../generated";
+import { google_ima_AdEvent_Type } from "../../generated/google-ima-types";
 
 const ImaType = google_ima_AdEvent_Type;
 export class AdEvent implements google.ima.AdEvent {

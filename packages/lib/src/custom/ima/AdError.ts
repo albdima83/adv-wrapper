@@ -1,4 +1,4 @@
-import { google_ima_AdError_ErrorCode, google_ima_AdError_Type } from "../../generated";
+import { google_ima_AdError_ErrorCode, google_ima_AdError_Type } from "../../generated/google-ima-types";
 
 const ImaErrorCode = google_ima_AdError_ErrorCode;
 const ImaType = google_ima_AdError_Type;

@@ -1,7 +1,7 @@
 import {
 	google_ima_ImaSdkSettings_CompanionBackfillMode,
 	google_ima_ImaSdkSettings_VpaidMode,
-} from "../../generated";
+} from "../../generated/google-ima-types";
 
 const ImaCompanionBackfillMode = google_ima_ImaSdkSettings_CompanionBackfillMode;
 const ImaVpaidMode = google_ima_ImaSdkSettings_VpaidMode;

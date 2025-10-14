@@ -1,25 +1,27 @@
-import {
-	VASTAd,
-	VASTClient,
-	VASTCreative,
-	VASTParser,
-	VASTResponse,
-	VASTTracker,
-} from "@dailymotion/vast-client";
-import { XMLParser } from "fast-xml-parser";
-import { AdBreak, VmapVMAP } from "../../types/vmpa";
-import { EventEmitter } from "../../utils/eventEmitter";
-import logger from "../../utils/logger";
-import { preloadVideo } from "../../utils/player";
-import { getTimeOffset } from "../../utils/time";
-import { Ad } from "./Ad";
+import { EventEmitter } from "../../helpers/eventEmitter";
+import logger from "../../helpers/logger";
+import { preloadVideo } from "../../helpers/player";
+import { getTimeOffset } from "../../helpers/time";
 import { AdDisplayContainer } from "./AdDisplayContainer";
 import { AdEvent } from "./AdEvent";
-import { AdPodInfo } from "./AdPodInfo";
 import { AdsRequest } from "./AdsRequest";
+
+import { Ad, Creative, VASTClient, VastResponse, VASTTracker } from "@dailymotion/vast-client";
+import VMAP, { AdBreak } from "@dailymotion/vmap";
+import { VASTAdAdEnriched } from "@lib/types/vast";
+import { fetchWithTimeout } from "../../helpers/request";
+import {
+	getLinearCreativeFromAd,
+	getSlotFromAds,
+	getVASTAdEnriched,
+	hasWaterfall,
+	isLinearCreative,
+} from "../../helpers/vast";
+import { Ad as GoogleImaAd } from "./Ad";
 
 const ADS_VIDEO_EVENTS: Array<keyof HTMLMediaElementEventMap> = [
 	"play",
+	"playing",
 	"pause",
 	"ended",
 	"waiting",
@@ -30,6 +32,8 @@ const ADS_VIDEO_EVENTS: Array<keyof HTMLMediaElementEventMap> = [
 	"seeked",
 	"timeupdate",
 	"durationchange",
+	"loadeddata",
+	"loadstart",
 	"loadedmetadata",
 	"suspend",
 	"abort",
@@ -38,32 +42,38 @@ const ADS_VIDEO_EVENTS: Array<keyof HTMLMediaElementEventMap> = [
 /** Threadshould to request new vast xml in milleseconds */
 const CUE_THREAD_SHOULD_REQUEST_MS = 500;
 
+/** Default timeout for loading video in milliseconds */
+const DEFAULT_LOAD_VIDEO_TIMEOUT = 8000;
+
 const TAG = "ima:AdsManager";
 export class AdsManager implements google.ima.AdsManager {
 	private adsRequest: AdsRequest;
 	private adDisplayContainer: AdDisplayContainer;
 	private adsRenderingSettings: google.ima.AdsRenderingSettings | undefined = undefined;
-	private vastTracker: VASTTracker | undefined;
-	private content: object | undefined = undefined;
+	private vastTracker: VASTTracker | null;
+	private content: object | null;
 	private eventEmitter: EventEmitter;
 	private cuePoints: Array<number>;
 	private cueMapPoints: Record<number, Array<AdBreak>>;
 	private started: boolean = false;
-	private nextAds: Array<VASTAd> = [];
+	private nextAds: Array<VASTAdAdEnriched> = [];
 	private totalAds = 0;
 	private totalTimeAds = 0;
 	private currentPodIndex = 0; // 0 = PREROLL, -1 = POSTROLL, 1 = MIDROLL
 	private currentPodTimeOffset = 0;
 	private canBeAdSkippable = false;
-	private currentAdVast: VASTAd | undefined = undefined;
-	private currentAd: Ad | undefined = undefined;
-	private currentCreative: VASTCreative | undefined = undefined;
-	private queueCreatives: Array<VASTCreative> = [];
+	private currentAdVast: VASTAdAdEnriched | undefined = undefined;
+	private currentExtensionsTrackingUrls: Record<string, string> | undefined = undefined;
+	private currentAd: GoogleImaAd | undefined = undefined;
+	private currentCreative: Creative | undefined = undefined;
+	private queueCreatives: Array<Creative> = [];
 	private processingAdv = false;
 	private timerUpdateContentTime: ReturnType<typeof setTimeout> | undefined = undefined;
 	private adRemainingTime: number = -1;
 	private adDuration: number = -1;
+
 	private quartilesFired = {
+		impression: false,
 		start: false,
 		firstQuartile: false,
 		midpoint: false,
@@ -72,10 +82,11 @@ export class AdsManager implements google.ima.AdsManager {
 	};
 
 	constructor(adsRequest: AdsRequest, adDisplayContainer: AdDisplayContainer) {
+		this.vastTracker = null;
+		this.content = null;
 		this.adsRequest = adsRequest;
 		this.adDisplayContainer = adDisplayContainer;
 		this.eventEmitter = new EventEmitter();
-		this.content = undefined;
 		this.cuePoints = [];
 		this.cueMapPoints = {};
 		this.adsRenderingSettings = undefined;
@@ -84,7 +95,7 @@ export class AdsManager implements google.ima.AdsManager {
 		this.canBeAdSkippable = false;
 		this.adRemainingTime = -1;
 		this.adDuration = -1;
-		this.fetchAds = this.fetchAds.bind(this);
+		this.fetchVmap = this.fetchVmap.bind(this);
 		this.attachContentMediaEventListeners = this.attachContentMediaEventListeners.bind(this);
 		this.detachContentMediaEventListeners = this.detachContentMediaEventListeners.bind(this);
 		this.handleContentTimeUpdate = this.handleContentTimeUpdate.bind(this);
@@ -104,10 +115,37 @@ export class AdsManager implements google.ima.AdsManager {
 	}
 
 	public destroy(): void {
+		logger.debug(TAG, "destroy");
+
+		// Stop timers
+		this.clearTimerUpdateContentTime();
+
+		// Remove media listeners
+		this.removeVideoListeners();
 		this.detachContentMediaEventListeners();
+
+		// Destroy display container (clears video, spinner, container, style)
+		this.adDisplayContainer.destroy();
+
+		// Clear event emitter listeners
 		this.eventEmitter.clearAllEventListeners();
-		this.content = undefined;
+		// Drop strong references for GC
+		this.vastTracker = null;
+		this.currentAdVast = undefined;
+		this.currentAd = undefined;
+		this.currentCreative = undefined;
+		this.currentExtensionsTrackingUrls = undefined;
+		this.queueCreatives = [];
+		this.nextAds = [];
+
+		// Reset state
+		this.content = null;
 		this.adsRenderingSettings = undefined;
+		this.started = false;
+		this.processingAdv = false;
+		this.canBeAdSkippable = false;
+		this.adRemainingTime = -1;
+		this.adDuration = -1;
 	}
 
 	public discardAdBreak(): void {}
@@ -127,37 +165,28 @@ export class AdsManager implements google.ima.AdsManager {
 		return this.adRemainingTime;
 	}
 	public getVolume(): number {
-		return this.adDisplayContainer.getVideoAdsElement().volume;
+		return this.adDisplayContainer.getVideoAdsElement()?.volume || -1;
 	}
 	public init(
 		width: number,
 		height: number,
-		viewMode: google.ima.ViewMode,
+		viewMode: "Fullscreen" | "Normal" | "Thumbnail" | "PictureInPicture",
 		videoElement?: HTMLVideoElement | null,
-	): void {
-		logger.debug(
-			TAG,
-			`init width[${width}] height[${height}] viewMode[${viewMode}] videoElement[${videoElement}]`,
-		);
-	}
+	): void {}
 
 	public isCustomClickTrackingUsed(): boolean {
-		logger.debug(TAG, `isCustomClickTrackingUsed`);
-		return false;
+		throw new Error("Method not implemented.");
 	}
 	public isCustomPlaybackUsed(): boolean {
-		logger.debug(TAG, `isCustomPlaybackUsed`);
-		return true;
+		throw new Error("Method not implemented.");
 	}
-	public pause(): void {
-		logger.debug(TAG, `pause`);
-	}
-	public resize(width: number, height: number, viewMode: google.ima.ViewMode): void {
-		logger.debug(TAG, `resize width[${width}] height[${height}] viewMode[${viewMode}]`);
-	}
-	public resume(): void {
-		logger.debug(TAG, `resume`);
-	}
+	public pause(): void {}
+	public resize(
+		width: number,
+		height: number,
+		viewMode: "Fullscreen" | "Normal" | "Thumbnail" | "PictureInPicture",
+	): void {}
+	public resume(): void {}
 	public setVolume(volume: number): void {
 		const videoAdsElement = this.adDisplayContainer.getVideoAdsElement();
 		if (!videoAdsElement) {
@@ -167,7 +196,10 @@ export class AdsManager implements google.ima.AdsManager {
 	}
 	public skip(): void {
 		const videoAdsElement = this.adDisplayContainer.getVideoAdsElement();
-		const skipDelay = this.currentCreative?.skipDelay || 0;
+		if (!this.currentCreative || (this.currentCreative && !isLinearCreative(this.currentCreative))) {
+			return;
+		}
+		const skipDelay = "skipDelay" in this.currentCreative ? this.currentCreative?.skipDelay || 0 : 0;
 		if (
 			!videoAdsElement ||
 			skipDelay <= 0 ||
@@ -188,19 +220,17 @@ export class AdsManager implements google.ima.AdsManager {
 		if (this.started) {
 			return;
 		}
+		logger.debug(TAG, `start`);
 		this.started = true;
-		if (this.cuePoints.length > 0) {
-			this.fetchVastAds(0);
-			this.attachContentMediaEventListeners();
-		} else {
-			this.playCreativities();
-		}
+		this.fetchVastAds(0);
+		this.attachContentMediaEventListeners();
 	}
+
 	public stop(): void {
 		this.started = false;
 	}
 	public updateAdsRenderingSettings(adsRenderingSettings: google.ima.AdsRenderingSettings): void {
-		logger.debug(TAG, `updateAdsRenderingSettings [${adsRenderingSettings}]`);
+		this.adsRenderingSettings = adsRenderingSettings;
 	}
 	public addEventListener(
 		type: string,
@@ -210,7 +240,6 @@ export class AdsManager implements google.ima.AdsManager {
 	): void {
 		this.eventEmitter.addEventListener(type, handler, capture, handlerScope);
 	}
-	/* eslint-disable @typescript-eslint/no-unused-vars */
 	public removeEventListener(
 		type: string,
 		handler: null | object,
@@ -220,173 +249,97 @@ export class AdsManager implements google.ima.AdsManager {
 		this.eventEmitter.removeEventListener(type, handler, capture);
 	}
 	public dispatchEvent(event: Event): boolean {
-		logger.debug(TAG, `dispatchEvent: [${event}]`);
 		return true;
 	}
 
-	public fetchAds(): Promise<AdsManager> {
-		const adTagUrl = this.adsRequest.adTagUrl;
-		return fetch(adTagUrl)
-			.then((response) => response.text())
-			.then(async (xmlText) => {
-				const parser = new XMLParser({
-					ignoreAttributes: false,
-					attributeNamePrefix: "@_",
-					textNodeName: "#text",
-				});
-				const jsonObj = parser.parse(xmlText);
-				//check if a valid json object
-				if (!jsonObj) {
-					return Promise.reject(new Error("Invalid XML response"));
+	public fetchVmap(): Promise<AdsManager> {
+		const adTagUrl = this.adsRequest?.adTagUrl;
+		const timeout = this.adsRequest?.vastLoadTimeout || 8000;
+		logger.debug(TAG, `fetchVmap: `);
+		logger.debug(TAG, adTagUrl);
+		// eslint-disable-next-line no-async-promise-executor
+		return new Promise<AdsManager>(async (resolve, reject) => {
+			try {
+				const response = await fetchWithTimeout(adTagUrl, { requestInit: { method: "GET" }, timeout });
+				if (!response || !response.ok) {
+					return reject(new Error(`HTTP error: ${response?.status || 503}`));
 				}
-				//check if a valid vast object
-				if (jsonObj["VAST"]) {
-					const vastXml = new globalThis.DOMParser().parseFromString(xmlText, "text/xml");
-					const vastParser = new VASTParser();
-					const vastXML = await vastParser.parseVAST(vastXml);
-					const adsSlot: Array<VASTAd> = [];
-					let totalDuration = 0;
-					let totalAds = 0;
-					logger.debug(TAG, `fetchVastAds: [${adTagUrl}]: `, vastXML);
-					const ads = vastXML?.ads ?? undefined;
-					if (ads && ads.length > 0) {
-						for (const ad of ads) {
-							const creative = this.getAdValidCreative(ad);
-							if (creative) {
-								adsSlot.push(ad);
-								totalDuration += creative.duration || 0;
-								totalAds += 1;
-							}
-						}
-					} else {
-						vastXML.errorURLTemplates?.forEach((errorUrl) => {
-							this.trackUrl(errorUrl);
-						});
-					}
-					this.nextAds = adsSlot;
-					this.totalAds = totalAds;
-					this.totalTimeAds = totalDuration;
-
-					logger.debug(TAG, `fetchVastAds totalAds: [${totalAds}] [${totalDuration}]`);
-				} else {
-					const vmpa = parser.parse(xmlText) as VmapVMAP;
-					const adBreaks = vmpa?.["vmap:VMAP"]["vmap:AdBreak"];
-					if (!adBreaks) {
-						return this;
-					}
-					if (Array.isArray(adBreaks)) {
-						adBreaks.forEach((adBreak) => {
-							const timeOffset = adBreak["@_timeOffset"];
-							if (timeOffset) {
-								const time = getTimeOffset(timeOffset);
-								if (!isNaN(time) && this.isValidAdBreak(adBreak)) {
-									logger.debug(TAG, `vmap adBreak timeOffset [${timeOffset}]:`, time);
-									if (!this.cuePoints.includes(time)) {
-										this.cuePoints.push(time);
-									}
-									const adBreaks = this.cueMapPoints[time] || [];
-									adBreaks.push(adBreak);
-									this.cueMapPoints[time] = adBreaks;
-								}
-							}
-						});
-					} else {
-						const timeOffset = adBreaks["@_timeOffset"];
-						if (timeOffset) {
-							const time = getTimeOffset(timeOffset);
-							if (!isNaN(time) && this.isValidAdBreak(adBreaks)) {
+				this.cuePoints = [];
+				const text = await response.text();
+				logger.debug(TAG, `VMAP response: ${text}`);
+				const parser = new DOMParser();
+				const xmlDoc = parser.parseFromString(text, "text/xml");
+				const vmap = new VMAP(xmlDoc);
+				const adBreaks = vmap.adBreaks;
+				if (!adBreaks || adBreaks.length === 0) {
+					return reject(new Error("No AdBreaks found in VMAP response"));
+				}
+				adBreaks.forEach((adBreak) => {
+					const timeOffset = adBreak.timeOffset;
+					if (timeOffset) {
+						const time = getTimeOffset(timeOffset);
+						if (!isNaN(time) && this.isValidVMAPAdBreak(adBreak)) {
+							logger.debug(TAG, `vmap adBreak timeOffset [${timeOffset}]:`, time);
+							if (!this.cuePoints.includes(time)) {
 								this.cuePoints.push(time);
-								this.cueMapPoints[time] = [adBreaks];
 							}
+							const adBreaks = this.cueMapPoints[time] || [];
+							adBreaks.push(adBreak);
+							this.cueMapPoints[time] = adBreaks;
 						}
 					}
+				});
+				logger.debug(TAG, "cuePoints:", this.cuePoints);
+				return resolve(this);
+			} catch (err: unknown) {
+				if (err instanceof Error && err.name === "AbortError") {
+					reject(new Error(`Request timed out after ${timeoutMs}ms`));
+				} else {
+					reject(err);
 				}
-				this.adDisplayContainer.initialize();
-				return this;
-			})
-			.catch((error) => {
-				return Promise.reject(error);
-			});
+			}
+		});
 	}
 
-	private isValidContentObject(content: object | undefined): content is object & { currentTime: number } {
+	private isValidVMAPAdBreak(adBreak: AdBreak): boolean {
+		const isLinear = adBreak.breakType?.toLowerCase() !== "nonlinear";
+		const adSource = adBreak.adSource;
+		if (!isLinear || !adSource) {
+			return false;
+		}
+		logger.debug(TAG, "isValidVMAPAdBreak adSource:", adSource);
+		logger.debug(TAG, "isValidVMAPAdBreak adTagURI:", adSource.adTagURI);
+		const adTagUrl = adSource.adTagURI?.uri?.trim();
+		if (!adTagUrl) {
+			return false;
+		}
+		return true;
+	}
+
+	private isValidContentObject(content: object | null): content is object & { currentTime: number } {
 		return !!content && (content instanceof HTMLVideoElement || "currentTime" in content);
 	}
 
 	private allAdsCompleted(): void {
 		this.removeVideoListeners();
-		//if finisched all cue points, notify that all ads completed
-		if (this.cuePoints.length === 0) {
+		if (!this.cuePoints || this.cuePoints.length === 0) {
 			this.dispatchAdsEvent(google.ima.AdEvent.Type.ALL_ADS_COMPLETED);
 		}
-		//clear all data
 		this.nextAds = [];
 		this.queueCreatives = [];
-		this.vastTracker = undefined;
+		this.vastTracker = null;
 		this.currentAdVast = undefined;
 		this.currentAd = undefined;
 		this.currentCreative = undefined;
+		this.currentExtensionsTrackingUrls = undefined;
 		this.adRemainingTime = -1;
 		this.canBeAdSkippable = false;
-		this.adDisplayContainer?.hideAdVideoElement();
-		this.adDisplayContainer?.clearAdVideoElement();
 		this.adDisplayContainer?.hide();
 		this.processingAdv = false;
 		this.dispatchAdsEvent(google.ima.AdEvent.Type.CONTENT_RESUME_REQUESTED);
 	}
 
-	private playCreativities(): void {
-		this.processingAdv = true;
-		const hasPreviosAdv = !!this.currentAd;
-		this.currentCreative = undefined;
-		if (this.currentAdVast && this.queueCreatives.length > 0) {
-			const creative = this.queueCreatives.shift();
-			if (!creative) {
-				return this.playCreativities();
-			}
-			const mediaFiles = creative.mediaFiles;
-			if (mediaFiles && mediaFiles.length > 0) {
-				for (const mediaFile of mediaFiles) {
-					const mimeType = mediaFile.mimeType;
-					if (mimeType && mimeType.startsWith("video/mp4") && mediaFile.fileURL) {
-						this.currentCreative = creative;
-						this.vastTracker = new VASTTracker(null, this.currentAdVast, this.currentCreative);
-						const adPosition = this.totalAds - this.nextAds.length;
-						const podInfo = new AdPodInfo(
-							adPosition,
-							false,
-							this.totalTimeAds,
-							this.currentPodIndex,
-							this.currentPodTimeOffset,
-							this.totalAds,
-						);
-						logger.debug(TAG, `current podInfo: [${adPosition}] [${this.totalTimeAds}] [${this.totalAds}]`);
-						this.currentAd = new Ad(this.currentAdVast, creative, mediaFile, podInfo);
-						if (!hasPreviosAdv) {
-							this.dispatchAdsEvent(google.ima.AdEvent.Type.CONTENT_PAUSE_REQUESTED);
-						}
-						this.playAdsContent(mediaFile.fileURL).catch((error) => {
-							logger.error(TAG, `playAdsContent error: `, error);
-						});
-						return;
-					}
-				}
-			}
-			return this.playCreativities();
-		}
-
-		if (!this.nextAds || this.nextAds.length === 0) {
-			this.allAdsCompleted();
-			return;
-		}
-		const vastAd = this.nextAds.shift();
-		if (!vastAd) {
-			return this.playCreativities();
-		}
-		this.currentAdVast = vastAd;
-		this.queueCreatives = this.getCreativities(vastAd);
-		return this.playCreativities();
-	}
+	private playCreativities(): void {}
 
 	private handleContentTimeUpdate(): void {
 		const content = this.content;
@@ -406,23 +359,23 @@ export class AdsManager implements google.ima.AdsManager {
 		logger.debug(TAG, `Content current time: [${currentTime}]`);
 		const nextCue = this.cuePoints.find((cue) => Math.abs(cue - currentTime) <= CUE_THREAD_SHOULD_REQUEST_MS);
 		if (nextCue) {
-			logger.debug(TAG, `fetchVastAds: [${nextCue}]`);
 			this.fetchVastAds(nextCue);
 		}
 	}
 
 	private clearTimerUpdateContentTime(): void {
-		clearTimeout(this.timerUpdateContentTime);
+		if (this.timerUpdateContentTime) {
+			clearTimeout(this.timerUpdateContentTime);
+			this.timerUpdateContentTime = undefined;
+		}
 	}
 
 	private startTimerUpdateContentTime(): void {
-		//timeupdate basedon hardwareConcurrency value
-		const timeUpdate = (globalThis.navigator?.hardwareConcurrency || 0) <= 2 ? 500 : 300;
 		this.clearTimerUpdateContentTime();
 		this.timerUpdateContentTime = setTimeout(() => {
 			this.handleContentTimeUpdate();
 			this.startTimerUpdateContentTime();
-		}, timeUpdate);
+		}, 300);
 	}
 
 	private attachContentMediaEventListeners(): void {
@@ -451,167 +404,183 @@ export class AdsManager implements google.ima.AdsManager {
 		}
 	}
 
-	private isValidAdBreak(adBreak: AdBreak): boolean {
-		const adSource = adBreak["vmap:AdSource"];
-		if (!adSource) {
-			return false;
-		}
-		const adTagUrl = adSource["vmap:AdTagURI"]?.["#text"]?.trim();
-		if (!adTagUrl) {
-			return false;
-		}
-		return true;
-	}
-
-	private getAdValidCreative(ad: VASTAd): VASTCreative | undefined {
-		const creatives = ad.creatives;
-		if (creatives && creatives.length > 0) {
-			for (const creative of creatives) {
-				const creativeType = creative.type;
-				//@TODO manage not linear creativity like iframe/img etc...
-				if (creativeType === "linear") {
-					const linearCreative = creative;
-					const mediaFiles = linearCreative.mediaFiles;
-					if (mediaFiles && mediaFiles.length > 0) {
-						for (const mediaFile of mediaFiles) {
-							const mimeType = (mediaFile.mimeType || "").toLowerCase();
-							if (mimeType && mimeType === "video/mp4" && mediaFile.fileURL) {
-								return creative;
-							}
-						}
-					}
-				}
-			}
-		}
-		return undefined;
-	}
-
-	private getCreativities(ad: VASTAd): Array<VASTCreative> {
-		const creatives = [];
-		const adCreatives = ad.creatives;
-		if (adCreatives && adCreatives.length > 0) {
-			for (const creative of adCreatives) {
-				const creativeType = creative.type;
-				if (creativeType === "linear") {
-					const linearCreative = creative as VASTCreative;
-					const mediaFiles = linearCreative.mediaFiles;
-					if (mediaFiles && mediaFiles.length > 0) {
-						for (const mediaFile of mediaFiles) {
-							const mimeType = mediaFile.mimeType;
-							if (mimeType && mimeType.startsWith("video/mp4") && mediaFile.fileURL) {
-								creatives.push(creative);
-								break;
-							}
-						}
-					}
-				}
-			}
-		}
-		return creatives;
-	}
-
-	private trackingEvent(event: string) {
-		const creative = this.currentCreative;
-		if (!creative) {
+	private trackingExtensionEvent(event: string) {
+		const traclingUrls = this.currentExtensionsTrackingUrls;
+		if (!traclingUrls) {
 			return;
 		}
-		const trackingEvents = creative.trackingEvents;
-		const trackEventUrls = trackingEvents?.[event];
-		if (!trackEventUrls) {
-			return;
-		}
-		for (const url of trackEventUrls) {
+		const url = traclingUrls[event];
+		if (url) {
 			this.trackUrl(url);
 		}
 	}
 
 	private trackUrl(uri: string): void {
 		try {
-			if (globalThis) {
-				const i = new globalThis.Image();
+			if (window) {
+				const i = new Image();
 				i.src = uri;
 			}
-		} catch (error) {
-			logger.error(TAG, `trackUrl [${uri}] error: `, error);
-		}
+		} catch (ex) {}
 	}
 
-	private getPromiseVastClient(adTagUrl: string): Promise<VASTResponse> {
+	private getPromiseVastClient(adTagUrl: string, allowMultipleAds: boolean = true): Promise<VastResponse> {
 		const vastClient = new VASTClient();
-		return vastClient.get(adTagUrl);
+		return vastClient
+			.get(adTagUrl, {
+				timeout: this.adsRequest.vastLoadTimeout,
+				resolveAll: true,
+				allowMultipleAds: allowMultipleAds,
+			})
+			.catch((ex) => {
+				logger.error(TAG, `VASTClient error [${adTagUrl}]: `, ex);
+				throw ex;
+			});
 	}
 
+	private processVastResponses(responses: PromiseSettledResult<VastResponse>[]): {
+		adsSlot: VASTAdAdEnriched[];
+		totalDuration: number;
+		totalAds: number;
+	} {
+		const adsSlot: VASTAdAdEnriched[] = [];
+		let totalDuration = 0;
+		let totalAds = 0;
+
+		for (const response of responses) {
+			if (response.status === "rejected") {
+				continue;
+			}
+
+			const vastResponse = response.value;
+			if (!vastResponse?.ads?.length) {
+				vastResponse.errorURLTemplates?.forEach((errorUrl: string) => {
+					this.trackUrl(errorUrl);
+				});
+				continue;
+			}
+
+			const slotAds = getSlotFromAds(vastResponse.ads);
+			logger.debug(TAG, "fetchVast vastResponse:", vastResponse);
+
+			if (slotAds?.standaloneAds?.length && hasWaterfall(slotAds.standaloneAds[0])) {
+				logger.debug(TAG, "fetchVast Creating WaterfallAdSource:", slotAds.standaloneAds);
+				const ad = slotAds.standaloneAds.shift();
+				if (ad) {
+					const adEnrich = getVASTAdEnriched(ad, slotAds.standaloneAds);
+					adsSlot.push(adEnrich);
+					const creative = getLinearCreativeFromAd(adEnrich);
+					totalDuration += creative?.duration || 0;
+					totalAds += 1;
+				}
+			} else if (slotAds?.podAds?.length) {
+				logger.debug(TAG, "fetchVast podAds:", slotAds.podAds);
+				for (const ad of slotAds.podAds) {
+					const adEnrich = getVASTAdEnriched(ad, slotAds.standaloneAds);
+					adsSlot.push(adEnrich);
+					const creative = getLinearCreativeFromAd(adEnrich);
+					totalDuration += creative?.duration || 0;
+					totalAds += 1;
+				}
+			} else if (slotAds?.standaloneAds?.length) {
+				logger.debug(TAG, "fetchVast standaloneAds:", slotAds.standaloneAds);
+				const ad = slotAds.standaloneAds.shift();
+				if (ad) {
+					const adEnrich = getVASTAdEnriched(ad, slotAds.standaloneAds);
+					adsSlot.push(adEnrich);
+					const creative = getLinearCreativeFromAd(adEnrich);
+					totalDuration += creative?.duration || 0;
+					totalAds += 1;
+				}
+			}
+		}
+
+		return { adsSlot, totalDuration, totalAds };
+	}
 	private async fetchVastAds(time: number): Promise<void> {
 		if (!this.started) {
 			return;
 		}
 		try {
+			logger.debug(TAG, `time: [${time}]`);
 			this.currentPodIndex = time > 0 ? this.currentPodIndex + 1 : time;
 			this.currentPodTimeOffset = time;
 			const adBreaks = this.cueMapPoints[time];
 			delete this.cueMapPoints[time];
-			const promiseVastFetch: Array<Promise<VASTResponse>> = [];
-			let totalDuration = 0;
-			let totalAds = 0;
 			if (adBreaks) {
-				const adsSlot: Array<VASTAd> = [];
-				for (const adBreak of adBreaks) {
-					const adSource = adBreak["vmap:AdSource"];
-					if (adSource) {
-						const adTagUrl = adSource["vmap:AdTagURI"]?.["#text"]?.trim();
-						if (adTagUrl) {
-							promiseVastFetch.push(this.getPromiseVastClient(adTagUrl));
+				const promiseVastFetch = adBreaks
+					.map((adBreak) => {
+						const adSource = adBreak.adSource;
+						const adTagUrl = adSource?.adTagURI?.uri?.trim();
+						if (adSource && adTagUrl) {
+							const allowMultipleAds = Boolean(adSource.allowMultipleAds ?? true);
+							logger.debug(
+								TAG,
+								`fetchVast adBreak adTagUrl: [${adTagUrl}], allowMultipleAds: [${allowMultipleAds}]`,
+							);
+							return this.getPromiseVastClient(adTagUrl, allowMultipleAds);
 						}
-					}
-				}
+						return null;
+					})
+					.filter((promise): promise is Promise<VastResponse> => promise !== null);
 				const responses = await Promise.allSettled(promiseVastFetch);
-				for (const response of responses) {
-					if (response.status === "fulfilled") {
-						const vastResponse = response.value;
-						const ads = vastResponse?.ads ?? undefined;
-						if (ads && ads.length > 0) {
-							for (const ad of ads) {
-								const creative = this.getAdValidCreative(ad);
-								if (creative) {
-									adsSlot.push(ad);
-									totalDuration += creative.duration || 0;
-									totalAds += 1;
-								}
-							}
-						} else {
-							vastResponse.errorURLTemplates?.forEach((errorUrl) => {
-								this.trackUrl(errorUrl);
-							});
-						}
-					}
-				}
+				const { adsSlot, totalDuration, totalAds } = this.processVastResponses(responses);
 				this.nextAds = adsSlot;
 				this.totalAds = totalAds;
 				this.totalTimeAds = totalDuration;
-
 				/** Fires when an ad rule or a VMAP ad break would have played if autoPlayAdBreaks is false.*/
 				//this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_BREAK_READY);
-
-				logger.debug(TAG, `fetchVastAds totalAds: [${totalAds}] [${totalDuration}]`);
-				if (!this.nextAds || this.nextAds.length === 0) {
+				logger.debug(
+					TAG,
+					`fetchVastAds: [${this.nextAds.length}] ads found, total duration: [${this.totalTimeAds}]`,
+				);
+				if (this.nextAds.length === 0) {
 					this.allAdsCompleted();
 				} else {
 					/** Fires when an ads list is loaded. */
 					this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_METADATA);
-					this.playCreativities();
+					this.adDisplayContainer.loadAds(this.nextAds);
 				}
-			} else {
-				this.allAdsCompleted();
 			}
 		} catch (error) {
 			logger.error(TAG, "fetchVastAds error:", error);
 		}
 	}
 
+	private handleQuartiles(percentage: number) {
+		if (!this.quartilesFired.impression) {
+			this.quartilesFired.impression = true;
+			this.dispatchAdsEvent(google.ima.AdEvent.Type.IMPRESSION);
+		}
+		if (!this.quartilesFired.start) {
+			this.quartilesFired.start = true;
+			this.dispatchAdsEvent(google.ima.AdEvent.Type.STARTED);
+		}
+
+		if (!this.quartilesFired.firstQuartile && percentage >= 0.25) {
+			this.quartilesFired.firstQuartile = true;
+			this.dispatchAdsEvent(google.ima.AdEvent.Type.FIRST_QUARTILE);
+		}
+
+		if (!this.quartilesFired.midpoint && percentage >= 0.5) {
+			this.quartilesFired.midpoint = true;
+			this.dispatchAdsEvent(google.ima.AdEvent.Type.MIDPOINT);
+		}
+
+		if (!this.quartilesFired.thirdQuartile && percentage >= 0.75) {
+			this.quartilesFired.thirdQuartile = true;
+			this.dispatchAdsEvent(google.ima.AdEvent.Type.THIRD_QUARTILE);
+		}
+	}
+
 	// REGION: ADS EVENTS
 	private dispatchAdsEvent(name: google.ima.AdEvent.Type): void {
-		logger.debug(TAG, "dispatchAdsEvent: ", name);
-		this.eventEmitter.emit(name, new AdEvent(name, this.currentAd));
+		try {
+			logger.debug(TAG, "dispatchAdsEvent: ", name);
+			this.eventEmitter.emit(name, new AdEvent(name, this.currentAd));
+		} catch (ex) {
+			logger.error(TAG, "dispatchAdsEvent error: ", ex);
+		}
 	}
 
 	//END REGION
@@ -622,10 +591,10 @@ export class AdsManager implements google.ima.AdsManager {
 		if (!videoAdsElement) {
 			return;
 		}
-		switch (ev.type as keyof GlobalEventHandlersEventMap) {
-			case "loadstart": {
-				/** Fires when the impression URL has been pinged. */
-				this.dispatchAdsEvent(google.ima.AdEvent.Type.IMPRESSION);
+		switch (ev.type) {
+			case "canplay": {
+				this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_CAN_PLAY);
+				this.vastTracker?.trackImpression();
 				break;
 			}
 			case "durationchange": {
@@ -635,25 +604,36 @@ export class AdsManager implements google.ima.AdsManager {
 				}
 				break;
 			}
-			case "canplay": {
-				/** Fires when the ad is ready to play without buffering, either at the beginning of the ad or after buffering completes.*/
-				this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_CAN_PLAY);
-				break;
-			}
+
+			case "loadstart":
+			case "loadeddata":
 			case "loadedmetadata": {
-				break;
-			}
-			case "play": {
-				if (!this.quartilesFired.start) {
-					this.quartilesFired.start = true;
-					this.dispatchAdsEvent(google.ima.AdEvent.Type.STARTED);
-				} else {
-					this.dispatchAdsEvent(google.ima.AdEvent.Type.RESUMED);
+				/** Fires when the impression URL has been pinged. */
+				this.vastTracker?.load();
+				if (!this.quartilesFired.impression) {
+					this.quartilesFired.impression = true;
+					this.dispatchAdsEvent(google.ima.AdEvent.Type.IMPRESSION);
 				}
 				break;
 			}
+			case "play":
+			case "playing": {
+				this.vastTracker?.setPaused(false);
+				/** Fires when the impression URL has been pinged. */
+				if (!this.quartilesFired.impression) {
+					this.quartilesFired.impression = true;
+					this.dispatchAdsEvent(google.ima.AdEvent.Type.IMPRESSION);
+				}
+				if (!this.quartilesFired.start) {
+					this.quartilesFired.start = true;
+					this.dispatchAdsEvent(google.ima.AdEvent.Type.STARTED);
+				}
+				break;
+			}
+
 			case "pause": {
-				//this.dispatchAdsEvent(google.ima.AdEvent.Type.PAUSED);
+				//this.dispatchAdsEvent(AdEvent.Type.PAUSED);
+				//this.vastTracker?.setPaused(true);
 				break;
 			}
 			case "timeupdate": {
@@ -662,34 +642,23 @@ export class AdsManager implements google.ima.AdsManager {
 					const currentTime = videoAdsElement.currentTime || 0;
 					const percentage = currentTime / videoDuration;
 					const remainingTime = videoDuration - currentTime;
-					const skipDelay = this.currentCreative?.skipDelay || 0;
+					const skipDelay =
+						this.currentCreative && isLinearCreative(this.currentCreative)
+							? "skipDelay" in this.currentCreative
+								? this.currentCreative?.skipDelay || 0
+								: 0
+							: 0;
 					this.adRemainingTime = remainingTime;
 					this.adDuration = videoDuration;
 					logger.debug(
 						TAG,
 						`video adv currentTime: ${currentTime}, Percentage: ${percentage}%, SkipDelay: ${skipDelay}`,
 					);
-					if (!this.quartilesFired.start) {
-						this.quartilesFired.start = true;
-						this.dispatchAdsEvent(google.ima.AdEvent.Type.STARTED);
-					}
 
-					if (!this.quartilesFired.firstQuartile && percentage >= 0.25) {
-						this.quartilesFired.firstQuartile = true;
-						this.dispatchAdsEvent(google.ima.AdEvent.Type.FIRST_QUARTILE);
-					}
-
-					if (!this.quartilesFired.midpoint && percentage >= 0.5) {
-						this.quartilesFired.midpoint = true;
-						this.dispatchAdsEvent(google.ima.AdEvent.Type.MIDPOINT);
-					}
-
-					if (!this.quartilesFired.thirdQuartile && percentage >= 0.75) {
-						this.quartilesFired.thirdQuartile = true;
-						this.dispatchAdsEvent(google.ima.AdEvent.Type.THIRD_QUARTILE);
-					}
-					//@TODO: debounce the event for ad progress
 					this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_PROGRESS);
+
+					this.handleQuartiles(percentage);
+
 					this.vastTracker?.setProgress(currentTime);
 					if (!this.canBeAdSkippable && skipDelay > 0 && currentTime >= skipDelay) {
 						this.canBeAdSkippable = true;
@@ -703,6 +672,7 @@ export class AdsManager implements google.ima.AdsManager {
 				break;
 			}
 			case "ended": {
+				logger.debug(TAG, `video adv ended`);
 				this.adRemainingTime = -1;
 				this.adDuration = -1;
 				if (!this.quartilesFired.complete) {
@@ -717,14 +687,13 @@ export class AdsManager implements google.ima.AdsManager {
 	}
 
 	private adsVideoErrorListener(ev: Event): void {
-		logger.error(TAG, "adsVideoErrorListener: ", ev);
-		this.adDisplayContainer?.hideAdVideoElement();
-		this.adDisplayContainer?.clearAdVideoElement();
+		logger.error(TAG, "adsVideoErrorListener:", ev);
 		this.playCreativities();
 	}
 
 	private resetQuartilesFired(): void {
 		this.quartilesFired = {
+			impression: false,
 			start: false,
 			firstQuartile: false,
 			midpoint: false,
@@ -733,13 +702,34 @@ export class AdsManager implements google.ima.AdsManager {
 		};
 	}
 
-	private async playAdsContent(src: string): Promise<void> {
-		const videoAdsElement = this.adDisplayContainer.getVideoAdsElement();
+	private playNextInWaterfall(): boolean {
+		const currentAdVast = this.currentAdVast;
+		if (!currentAdVast?.adsSlotStandalone?.length) {
+			return false;
+		}
 
+		let nextAd: Ad | undefined;
+		while ((nextAd = currentAdVast.adsSlotStandalone.shift())) {
+			const creative = getLinearCreativeFromAd(nextAd);
+			if (creative) {
+				this.currentAdVast = getVASTAdEnriched(nextAd, currentAdVast.adsSlotStandalone);
+				this.playCreative(creative);
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private async playAdsContent(src: string, mimeType: string | undefined): Promise<void> {
+		logger.debug(TAG, `playAdsContent: ${src}`);
+
+		const videoAdsElement = this.adDisplayContainer.getVideoAdsElement();
 		if (!videoAdsElement) {
 			logger.error(TAG, "playAdsContent no Video Ads Element");
 			return this.playCreativities();
 		}
+		logger.debug(TAG, `playAdsContent: ${src} , currentAdVast:`, this.currentAdVast);
 
 		this.adRemainingTime = -1;
 		this.adDuration = -1;
@@ -748,13 +738,10 @@ export class AdsManager implements google.ima.AdsManager {
 		this.resetQuartilesFired();
 		this.removeVideoListeners();
 		this.adDisplayContainer?.show();
-		this.adDisplayContainer?.showLoader();
-		this.adDisplayContainer?.hideAdVideoElement();
-
-		videoAdsElement.src = src;
 		videoAdsElement.autoplay = true;
+		videoAdsElement.src = src;
 
-		const tryPlay = async (): Promise<boolean> => {
+		const tryToPlay = async (): Promise<boolean> => {
 			try {
 				await videoAdsElement.play();
 				return true;
@@ -776,35 +763,50 @@ export class AdsManager implements google.ima.AdsManager {
 		};
 
 		try {
-			await preloadVideo(videoAdsElement);
+			this.trackingExtensionEvent("show_ad");
+			let timeout = this.adsRenderingSettings?.loadVideoTimeout || DEFAULT_LOAD_VIDEO_TIMEOUT;
+			timeout = timeout <= 0 ? DEFAULT_LOAD_VIDEO_TIMEOUT : timeout;
+			await preloadVideo(videoAdsElement, src, timeout);
 			/*Fires when ad data is available.*/
 			this.dispatchAdsEvent(google.ima.AdEvent.Type.LOADED);
-			const played = await tryPlay();
+			this.vastTracker?.load();
+			this.trackingExtensionEvent("loaded");
+			const played = await tryToPlay();
 			if (played) {
+				this.vastTracker?.trackImpression();
+				//TODO: on ctv apps the player is already viewable
+				//if (this.adDisplayContainer.isViewable()) use this method to check if the ad is viewable
+				this.vastTracker?.trackViewableImpression();
 				this.addVideoListeners();
-				this.adDisplayContainer?.showAdVideoElement();
 				this.dispatchAdsEvent(google.ima.AdEvent.Type.AD_CAN_PLAY);
 			} else {
-				logger.error(TAG, "tryPlay preload or playback setup failed");
 				this.dispatchAdsEvent(google.ima.AdEvent.Type.LOG);
-				this.adDisplayContainer?.hideAdVideoElement();
 				this.playCreativities();
 			}
 		} catch (error) {
-			logger.error(TAG, "preload or playback setup failed:", error);
+			logger.error(TAG, "preload or playback setup failed:", (error as Error)?.message ?? "unknown");
+			this.vastTracker?.error();
 			this.dispatchAdsEvent(google.ima.AdEvent.Type.LOG);
-			this.adDisplayContainer?.hideAdVideoElement();
-			this.playCreativities();
-		} finally {
-			this.adDisplayContainer?.hideLoader();
+			if (!this.playNextInWaterfall()) {
+				logger.debug(TAG, "No more standalone ads to play, continuing...");
+				this.playCreativities();
+				return;
+			} else {
+				this.playCreativities();
+			}
 		}
 	}
+
 	private addVideoListeners() {
 		const videoAdsElement = this.adDisplayContainer.getVideoAdsElement();
 		if (!videoAdsElement) {
 			return;
 		}
-		ADS_VIDEO_EVENTS.forEach((type) => videoAdsElement.addEventListener(type, this.adsVideoEventsListener));
+		logger.debug(TAG, "addVideoListeners");
+		ADS_VIDEO_EVENTS.forEach((type) => {
+			logger.debug(TAG, "addVideoListener: ", type);
+			videoAdsElement.addEventListener(type, this.adsVideoEventsListener);
+		});
 		videoAdsElement.addEventListener("error", this.adsVideoErrorListener);
 	}
 

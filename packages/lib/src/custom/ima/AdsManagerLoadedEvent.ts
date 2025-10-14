@@ -1,5 +1,5 @@
 import { AdsManager } from "./AdsManager";
-import { google_ima_AdsManagerLoadedEvent_Type } from "../../generated";
+import { google_ima_AdsManagerLoadedEvent_Type } from "../../generated/google-ima-types";
 
 const ImaType = google_ima_AdsManagerLoadedEvent_Type;
 export class AdsManagerLoadedEvent implements google.ima.AdsManagerLoadedEvent {

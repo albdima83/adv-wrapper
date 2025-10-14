@@ -1,3 +1,5 @@
+import type Hls from "hls.js";
+
 //region TCFAPI
 type TCData = {
 	tcString: string;
@@ -42,6 +44,7 @@ declare global {
 		google?: unknown;
 		GoogleIma?: unknown;
 		__tcfapi?: TCFAPI;
+		Hls?: typeof Hls | undefined;
 	}
 }
 // end region
